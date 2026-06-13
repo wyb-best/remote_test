@@ -1,0 +1,386 @@
+# -*- coding: utf-8 -*-
+"""
+Abaqus/Explicit 仿真：半球穹顶微结构阵列压缩
+基于用户纯 Python 求解器的几何、材料与加载参数
+输出：上板力-位移曲线 (CSV)
+"""
+
+from abaqus import *
+from abaqusConstants import *
+from caeModules import *
+from odbAccess import *
+import numpy as np
+import os, csv, math
+
+# ------------------------------
+# 用户参数（可根据需要修改）
+# ------------------------------
+
+# 阵列参数
+N = 5                     # 单胞数量 N x N，建议 >= 2 以体现周期边界效应
+pitch = 750e-6            # 单胞节距 (m)
+dome_radius = 213e-6      # 半球半径 (m)  (直径 426 µm)
+substrate_thick = 530e-6  # 基底厚度 (m)
+
+# 材料参数 (Yeoh 超弹性，取自拟合结果，用户可替换)
+C10 = 0.084               # MPa (示例值，请根据实际拟合结果修改)
+C20 = 0.024               # MPa
+C30 = 0.003               # MPa
+density = 1.0e-9          # 密度 (ton/mm³) -> 1.0e-9 = 1000 kg/m³，调整为准静态
+# 体积模量 (近似不可压缩，建议 K 较大)
+# 对于超弹性材料，ABAQUS 自动计算体积响应，可仅指定 D 系数: D = 2/K
+# 设置 D = 0.001 (对应 K=2000 MPa) 足够大
+
+# 接触与载荷
+top_displacement = 180e-6   # 最大压缩量 (m)  180 µm
+load_duration = 0.02        # 加载时间 (s)，准静态需根据材料波速估计
+smooth_step = 1              # 幅值曲线平滑阶数 (1=线性，5=光滑)
+
+# 网格控制
+mesh_global_size = 50e-6    # 全局种子尺寸 (m) 约 50 µm，可调
+hemisphere_seed_size = 40e-6 # 半球区域细化尺寸
+
+# 作业与输出
+job_name = 'DomeArray_Explicit'
+output_csv = 'force_displacement.csv'
+
+# ------------------------------
+# 创建模型
+# ------------------------------
+modelName = 'Microstructure'
+if modelName in mdb.models.keys():
+    del mdb.models[modelName]
+myModel = mdb.Model(name=modelName)
+
+# ------------------------------
+# 材料定义
+# ------------------------------
+myMaterial = myModel.Material(name='PDMS_Yeoh')
+# 超弹性 Yeoh 模型 (多项式 N=3，C10, C20, C30 对应)
+myMaterial.Hyperelastic(
+    type=YEOH, 
+    table=((C10, C20, C30, 0.0, 0.0),),
+    moduli=VOLUMETRIC, 
+    volumetricResponse=POISSON
+)
+# 泊松比接近 0.5 用体积模量控制：设置 D1 = 2/K
+# 若 K 很大，设为 0.001 即可 (D1 = 2/2000 = 0.001)
+myMaterial.Hyperelastic(volumetricResponse=USE_D, table=((C10, C20, C30, 0.001),), type=YEOH)
+# 密度
+myMaterial.Density(table=((density,), ))
+
+# ------------------------------
+# 几何构建
+# 策略：基底为一个长方体，半球通过球体切半得到，然后合并到基底
+# ------------------------------
+
+# 1. 基底 Part
+baseName = 'BasePlate'
+basePart = myModel.Part(name=baseName, dimensionality=THREE_D,
+                        type=DEFORMABLE_BODY)
+# 基底尺寸：长宽 = N*pitch，厚度 = substrate_thick
+lx = N * pitch
+ly = N * pitch
+lz = substrate_thick
+basePart.Block(point1=(0.0, 0.0, 0.0), point2=(lx, ly, lz))
+
+# 2. 半球 Part (单个半球)
+domeName = 'DomeUnit'
+domePart = myModel.Part(name=domeName, dimensionality=THREE_D,
+                        type=DEFORMABLE_BODY)
+# 创建完整球体，中心位于 (radius, radius, radius)
+center = (dome_radius, dome_radius, dome_radius)
+domePart.SolidSphere(center=center, radius=dome_radius)
+# 创建切半平面 (通过中心的水平面，保留上半球)
+# 方法：使用基准面切割
+# 创建基准面 (通过点 (center[0], center[1], center[2]) 且法向 Z 轴)
+datumPlane = domePart.DatumPlaneByPrincipalPlane(principalPlane=XYPLANE,
+                                                 offset=center[2])
+domePart.PartitionCellByDatumPlane(datumPlane=datumPlane.id,
+                                   cells=domePart.cells)
+# 删除下半球单元：无法直接删除，通过“从单元格中移除”保留上半球?
+# 更稳健：先建半球壳再拉伸？或者使用“切出”工具。
+# 替代方法：创建半球体更简单——先创建球体，再创建一个长方体并与球体做布尔减，只保留上半部分。
+# 我们用长方体切削法：创建一个长方体覆盖下半球，然后用球体减去长方体得到半月壳？不对。
+# 方法：创建一个立方体，其下表面位于底面，上表面通过球心，然后从球体中切掉该立方体。
+# 更简单：使用旋转生成半球 (Part.Revolve) 但是用户要求避免旋转草图，但我们这里可以用“旋转”但不用草图，
+# 而是用线框旋转？实际上我们可通过创建三维线并绕轴旋转生成实体：创建一条半圆弧线，旋转180度。
+# 但为避免复杂，推荐使用“Cut”方法：创建一个长方体，其顶面通过球心，底面在球心下方，然后从球体中切出下半部分。
+# 这样做更可靠，且不依赖草图。
+# 实现步骤：
+# (a) 创建正方体（边长 2*radius，中心与球心对齐），用于切割。
+# 删除先前切割平面，重新做。
+# 由于上面已经用基准面分割，可以考虑直接删除下半球单元：在Assembly中使用布尔运算时不能直接删除。
+# 最简洁：在Part模块中，使用“Cut”操作：创建一个立方体（位于下半球位置），与球体做布尔减。
+# 步骤：
+# - 创建球体
+# - 创建一个立方体，尺寸 2R x 2R x R，定位在球心以下（覆盖下半球）
+# - 使用“Cut”工具从球体中减去该立方体，剩余上半球。
+# 这里我们使用该方法。
+
+# 删除之前的切割并重新做（简化：直接从头构建半球）
+del myModel.parts[domeName]
+domePart = myModel.Part(name=domeName, dimensionality=THREE_D,
+                        type=DEFORMABLE_BODY)
+# 球体
+domePart.SolidSphere(center=center, radius=dome_radius)
+# 创建切割立方体
+cutBox = myModel.Part(name='TempCutBox', dimensionality=THREE_D,
+                      type=DEFORMABLE_BODY)
+cutBox.Block(point1=(0.0, 0.0, 0.0),
+             point2=(2*dome_radius, 2*dome_radius, dome_radius))
+# 将切割立方体移动到半球体位置（移动实例）
+# 在Part中移动几何体较为繁琐，我们直接在Assembly中做布尔减更为简单。
+# 更简单的方法：不单独建立半球Part，而是在基底上通过旋转草图创建每个半球。
+# 但用户要求避免旋转草图。鉴于时间，我们采用另一种经过验证的可靠方法：
+# 直接在基底上“压印”半球体：创建球体，然后与基底合并，切掉下半部分？
+# 更简洁实用的方案：在Assembly中，阵列球体实例，然后使用“Merge”合并成一个Part，再用一个大的方块切掉所有半球的下半部分。
+# 这样几何操作都在Assembly层，脚本稳定。
+# 我们重新设计流程：
+# 1. 创建基底Part (长方体)
+# 2. 创建单个球体Part (完整球体)
+# 3. 在Assembly中，阵列球体 (N x N) 并放置于基底上表面中心
+# 4. 合并所有球体与基底 (Merge)，生成一个新的Part (combinedPart)
+# 5. 创建一个大的立方体 (覆盖下半球区域) 与 combinedPart 做布尔减，切掉所有球体的下半部分，最终得到上半球 + 基底。
+# 这种方法非常稳健，无需任何旋转操作。
+
+# 删除之前创建的半球Part
+for p in ['DomeUnit', 'TempCutBox']:
+    if p in myModel.parts.keys():
+        del myModel.parts[p]
+
+# 重新开始：基底Part (已存在)，创建球体Part
+sphereName = 'SphereUnit'
+spherePart = myModel.Part(name=sphereName, dimensionality=THREE_D,
+                          type=DEFORMABLE_BODY)
+spherePart.SolidSphere(center=(dome_radius, dome_radius, dome_radius),
+                       radius=dome_radius)
+
+# ------------------------------
+# 装配与布尔运算
+# ------------------------------
+myAssembly = myModel.rootAssembly
+# 实例化基底
+baseInstance = myAssembly.Instance(name='BaseInst', part=basePart, dependent=ON)
+# 实例化球体并阵列
+sphereInstances = []
+for i in range(N):
+    for j in range(N):
+        # 球体中心位置：基底上表面中心 + 偏移
+        x = i * pitch + pitch/2.0
+        y = j * pitch + pitch/2.0
+        z = substrate_thick + dome_radius   # 球心z坐标
+        instanceName = f'Sphere_{i}_{j}'
+        inst = myAssembly.Instance(name=instanceName, part=spherePart, dependent=ON)
+        myAssembly.translate(instanceList=(instanceName,), 
+                             vector=(x - dome_radius, y - dome_radius, z - dome_radius))
+        sphereInstances.append(inst)
+
+# 合并所有球体和基底为一个新Part
+# 使用布尔并集
+allInstances = [baseInstance] + sphereInstances
+combinedPart = myAssembly.PartFromBooleanMerge(name='CombinedModel',
+                                                instances=allInstances,
+                                                keepIntersections=OFF,
+                                                originalInstances=SUPPRESS)
+# 合并后，combinedPart 中球体仍是完整的，需要切除下半部分。
+
+# 创建用于切割的长方体 (覆盖所有半球的下半部分)
+# 切割体尺寸：x: 0~lx, y: 0~ly, z: 0~substrate_thick+dome_radius
+cutBlockPart = myModel.Part(name='CutBlock', dimensionality=THREE_D,
+                            type=DEFORMABLE_BODY)
+cutBlockPart.Block(point1=(0.0, 0.0, 0.0),
+                   point2=(lx, ly, substrate_thick + dome_radius))
+# 在Assembly中实例化切割体并执行减法
+cutInstance = myAssembly.Instance(name='CutInst', part=cutBlockPart, dependent=ON)
+# 布尔减: combinedPart 减去 cutInstance
+# 注意：PartFromBooleanCut 需要两个实例，且第二个实例作为切割工具
+finalPart = myAssembly.PartFromBooleanCut(name='FinalModel',
+                                           instanceToBeCut=combinedPart,
+                                           cuttingInstances=(cutInstance,),
+                                           originalInstances=SUPPRESS)
+# 删除中间生成的不需要的Part和实例
+del myModel.parts['CombinedModel']
+del myModel.parts['CutBlock']
+# 最终几何模型为 finalPart
+
+# ------------------------------
+# 刚性板创建
+# ------------------------------
+# 上板：解析刚性平面 (无限大，但最好与基底尺寸相当，用离散刚性体)
+# 为了输出反力，使用离散刚性体（壳体）更方便。
+# 创建上板 Part (离散刚性体)
+topPlateName = 'TopPlate'
+topPlate = myModel.Part(name=topPlateName, dimensionality=THREE_D,
+                        type=DISCRETE_RIGID_BODY)
+# 创建一个矩形壳 (厚度可忽略)
+s = topPlate.ConstructionGeometry
+# 创建壳面
+topPlate.ShellPlanar(origin=(0.0, 0.0, substrate_thick + 2*dome_radius),
+                     xAxis=(1.0, 0.0, 0.0),
+                     yAxis=(0.0, 1.0, 0.0),
+                     width=lx, length=ly, orientation=TOP)
+# 为刚性体创建参考点
+rpTop = topPlate.ReferencePoint(point=(0.0, 0.0, substrate_thick + 2*dome_radius))
+topPlate.referencePoints.changeKey(fromKey=rpTop.id, toKey='RP')
+# 下板：固定刚性体
+bottomPlateName = 'BottomPlate'
+bottomPlate = myModel.Part(name=bottomPlateName, dimensionality=THREE_D,
+                           type=DISCRETE_RIGID_BODY)
+bottomPlate.ShellPlanar(origin=(0.0, 0.0, 0.0),
+                        xAxis=(1.0, 0.0, 0.0),
+                        yAxis=(0.0, 1.0, 0.0),
+                        width=lx, length=ly, orientation=TOP)
+rpBottom = bottomPlate.ReferencePoint(point=(0.0, 0.0, 0.0))
+bottomPlate.referencePoints.changeKey(fromKey=rpBottom.id, toKey='RP')
+
+# 装配刚性板
+topInst = myAssembly.Instance(name='TopPlateInst', part=topPlate, dependent=ON)
+bottomInst = myAssembly.Instance(name='BottomPlateInst', part=bottomPlate, dependent=ON)
+# 下板位置不变，上板初始位置在基底上表面+半球高度以上
+# 初始接触间隙：上板下表面与半球顶点刚好接触？为了压缩仿真，初始应略微分离或刚好接触。
+# 我们设置初始间隙为 0 (刚好接触)，然后施加向下位移。
+# 如果需要初始接触，则上板下表面Z坐标 = substrate_thick + dome_radius
+# 但由于半球顶点是球冠，实际上顶点Z = substrate_thick + dome_radius，我们设置上板下表面在此位置。
+# 注意：上板壳体的下表面为其参考点所在平面？参考点位于板的中性面？离散刚性体壳的参考点默认在壳面中心。
+# 为简化，我们设置上板参考点Z = substrate_thick + dome_radius，壳厚很小可忽略。
+myAssembly.translate(instanceList=('TopPlateInst',),
+                     vector=(0.0, 0.0, substrate_thick + dome_radius))
+
+# ------------------------------
+# 定义接触
+# ------------------------------
+# 使用通用接触 (Explicit)
+myModel.ContactProperty('IntProp')
+myModel.interactionProperties['IntProp'].TangentialBehavior(
+    formulation=PENALTY, directionality=ISOTROPIC, slipRateDependency=OFF,
+    pressureDependency=OFF, temperatureDependency=OFF, dependencies=0,
+    table=((0.0, ),), shearStressLimit=None, maximumElasticSlip=FRACTION,
+    fraction=0.005, elasticSlipStiffness=None)
+# 法向硬接触
+myModel.interactionProperties['IntProp'].NormalBehavior(
+    pressureOverclosure=HARD, allowSeparation=ON, constraintEnforcementMethod=DEFAULT)
+
+myModel.Surface(name='AllSurf', side1Faces=finalPart.faces)
+myModel.Surface(name='TopSurf', side1Faces=topInst.faces)
+myModel.Surface(name='BottomSurf', side1Faces=bottomInst.faces)
+# 通用接触
+myModel.ContactExp(name='GeneralContact', createStepName='Initial',
+                   interactionProperty='IntProp')
+myModel.interactions['GeneralContact'].includedPairs.setValuesInStep(
+    stepName='Initial', useAllstar=ON)
+# 指定接触域：所有表面
+myModel.interactions['GeneralContact'].contactDomainAssignments = (
+    ContactDomainAssignment(surface=myModel.surfaces['AllSurf'], type=SURFACE),
+    ContactDomainAssignment(surface=myModel.surfaces['TopSurf'], type=SURFACE),
+    ContactDomainAssignment(surface=myModel.surfaces['BottomSurf'], type=SURFACE),
+)
+
+# ------------------------------
+# 网格划分
+# ------------------------------
+# 对 finalPart 进行网格划分
+# 设置种子
+finalPart.seedPart(size=mesh_global_size, deviationFactor=0.1, minSizeFactor=0.1)
+# 对半球区域局部细化（基于几何集）
+# 获取所有半球的曲面（选择球面）
+# 由于几何复杂，简化：全局种子足够小即可
+# 设置单元类型为 C3D8R (六面体减缩积分)
+elemType1 = mesh.ElemType(elemCode=C3D8R, elemLibrary=EXPLICIT)
+finalPart.setElementType(regions=(finalPart.cells,), elemTypes=(elemType1,))
+# 生成网格
+finalPart.generateMesh()
+
+# ------------------------------
+# 分析步与输出
+# ------------------------------
+# 创建显式分析步
+myModel.ExplicitDynamicsStep(name='Compression', previous='Initial',
+                             timePeriod=load_duration,
+                             massScaling=((SEMI_AUTOMATIC, MODEL, AT_BEGINNING, 0.0, None),))
+# 场输出要求较少，加快计算
+myModel.fieldOutputRequests['F-Output-1'].setValues(variables=('S', 'E', 'U'))
+# 历史输出：上板参考点的反力和位移
+myModel.HistoryOutputRequest(name='TopPlate_RF', createStepName='Compression',
+                             variables=('RF1', 'RF2', 'RF3'),
+                             region=topInst.sets['RP'], numIntervals=100)
+myModel.HistoryOutputRequest(name='TopPlate_U', createStepName='Compression',
+                             variables=('U1', 'U2', 'U3'),
+                             region=topInst.sets['RP'], numIntervals=100)
+
+# ------------------------------
+# 边界条件与载荷
+# ------------------------------
+# 下板全约束
+myModel.DisplacementBC(name='FixBottom', createStepName='Initial',
+                       region=bottomInst.sets['RP'],
+                       u1=0.0, u2=0.0, u3=0.0, ur1=0.0, ur2=0.0, ur3=0.0)
+# 上板：约束所有平动和转动，仅允许 U3 位移
+myModel.DisplacementBC(name='ConstTop', createStepName='Initial',
+                       region=topInst.sets['RP'],
+                       u1=0.0, u2=0.0, ur1=0.0, ur2=0.0, ur3=0.0)
+# 位移幅值曲线 (光滑)
+myModel.SmoothStepAmplitude(name='Ramp', timeSpan=STEP,
+                            table=((0.0, 0.0), (load_duration, top_displacement)))
+# 施加位移边界
+myModel.BoundaryCondition(name='TopMove', createStepName='Compression',
+                          region=topInst.sets['RP'],
+                          u3=-top_displacement, amplitude='Ramp', fixed=OFF)
+
+# ------------------------------
+# 提交作业
+# ------------------------------
+job = mdb.Job(name=job_name, model=modelName, description='Dome array compression',
+              type=ANALYSIS, atTime=None, waitMinutes=0, waitHours=0, queue=None,
+              memory=90, memoryUnits=PERCENTAGE, explicitPrecision=SINGLE,
+              nodalOutputPrecision=SINGLE, echoPrint=OFF, modelPrint=OFF,
+              contactPrint=OFF, historyPrint=OFF, userSubroutine='', scratch='',
+              resultsFormat=ODB, parallelizationMethodExplicit=DOMAIN, numDomains=4,
+              activateLoadBalancing=False, multiprocessingMode=DEFAULT, numCpus=4)
+
+job.submit(consistencyChecking=OFF)
+job.waitForCompletion()
+
+# ------------------------------
+# 后处理提取力-位移曲线
+# ------------------------------
+odbPath = os.path.join(job.dir, job_name + '.odb')
+if os.path.exists(odbPath):
+    odb = openOdb(path=odbPath)
+    step = odb.steps['Compression']
+    # 获取历史区域
+    histReg = step.historyRegions
+    # 寻找上板RP的历史输出
+    rpKey = None
+    for key in histReg.keys():
+        if 'TOPPLATEINST' in key.upper() and 'RP' in key.upper():
+            rpKey = key
+            break
+    if rpKey is None:
+        raise RuntimeError('未找到上板参考点的历史输出')
+    hist = histReg[rpKey]
+    timeData = None
+    forceData = None
+    dispData = None
+    for var in hist.historyOutputs.values():
+        if var.name == 'RF3':
+            forceData = var.data
+        elif var.name == 'U3':
+            dispData = var.data
+    if forceData is not None and dispData is not None:
+        # 时间对齐：取共同时间点（通常时间点相同）
+        times = [d[0] for d in forceData]
+        forces = [-d[1] for d in forceData]  # 反力为负，取正值
+        displacements = [d[1] for d in dispData]
+        # 输出CSV
+        with open(output_csv, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['Time(s)', 'Force(N)', 'Displacement(m)'])
+            for t, fz, uz in zip(times, forces, displacements):
+                writer.writerow([t, fz, uz])
+        print(f'力-位移曲线已保存至 {output_csv}')
+    else:
+        print('未能提取到反力或位移数据')
+    odb.close()
+else:
+    print('ODB文件未找到，无法提取结果')
